@@ -1,0 +1,28 @@
+name: aether_lexicon
+description: "A new Flutter project."
+publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+
+version: 1.0.0+2
+
+environment:
+  sdk: ^3.10.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  audioplayers: ^6.5.1
+  cupertino_icons: ^1.0.8
+  google_mobile_ads: ^5.3.1
+  shared_preferences: ^2.5.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/music/Celestial Bloom Intro.mp3
+    - assets/music/Celestial Bloom Soul.mp3
+    - assets/music/Celestial_Bloom.mp3

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:math';
 import 'dart:ui';
 
@@ -9,8 +10,39 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-extension ColorOpacityCompat on Color {
-  Color withValues({double? alpha}) => withOpacity(alpha ?? opacity);
+class GameLog {
+  static void info(String category, String message, {Object? error}) {
+    final line = '[$category] $message';
+    developer.log(line, name: 'AetherLexicon', error: error);
+    debugPrint(line);
+  }
+}
+
+enum RewardedAdShowOutcome {
+  rewarded,
+  dismissed,
+  failedToShow,
+  unavailable,
+  timedOut,
+}
+
+class AdBootstrap {
+  AdBootstrap._();
+
+  static final AdBootstrap instance = AdBootstrap._();
+
+  bool _initialized = false;
+
+  Future<void> initialize() async {
+    if (_initialized) return;
+    GameLog.info('ads.init', 'Initializing Mobile Ads SDK');
+    final status = await MobileAds.instance.initialize();
+    _initialized = true;
+    GameLog.info(
+      'ads.init',
+      'Mobile Ads initialized with ${status.adapterStatuses.length} adapters',
+    );
+  }
 }
 
 class GameFeedback {
@@ -131,9 +163,12 @@ class RewardedLifeService {
 
   RewardedAd? _rewardedAd;
   bool _isLoading = false;
+  DateTime? _lastLoadStartedAt;
+  String? _lastLoadFailure;
 
   bool get isReady => _rewardedAd != null;
   bool get isLoading => _isLoading;
+  String? get lastLoadFailure => _lastLoadFailure;
 
   String? get _adUnitId {
     if (kIsWeb) return null;
@@ -147,86 +182,194 @@ class RewardedLifeService {
     }
   }
 
-  Future<void> preload() async {
-    if (_isLoading || _rewardedAd != null) return;
+  String get _appId {
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.iOS:
+        return 'ca-app-pub-6872966866625773~6671047917';
+      case TargetPlatform.android:
+        return 'unknown-android-app-id';
+      default:
+        return 'unsupported-platform';
+    }
+  }
+
+  Future<void> preload({bool force = false}) async {
+    if (_isLoading) {
+      GameLog.info(
+        'ads.rewarded',
+        'Preload skipped because a load is in flight',
+      );
+      return;
+    }
+    if (!force && _rewardedAd != null) {
+      GameLog.info(
+        'ads.rewarded',
+        'Preload skipped because rewarded ad is ready',
+      );
+      return;
+    }
     final adUnitId = _adUnitId;
-    if (adUnitId == null) return;
+    if (adUnitId == null) {
+      GameLog.info(
+        'ads.rewarded',
+        'Preload skipped because platform is unsupported',
+      );
+      return;
+    }
 
     _isLoading = true;
-    await RewardedAd.load(
+    _lastLoadFailure = null;
+    _lastLoadStartedAt = DateTime.now();
+    _rewardedAd?.dispose();
+    _rewardedAd = null;
+    GameLog.info(
+      'ads.rewarded',
+      'Loading rewarded ad. appId=$_appId unitId=$adUnitId platform=$defaultTargetPlatform',
+    );
+
+    RewardedAd.load(
       adUnitId: adUnitId,
       request: const AdRequest(),
       rewardedAdLoadCallback: RewardedAdLoadCallback(
         onAdLoaded: (ad) {
           _isLoading = false;
           _rewardedAd = ad;
+          final duration = _lastLoadStartedAt == null
+              ? null
+              : DateTime.now().difference(_lastLoadStartedAt!);
+          GameLog.info(
+            'ads.rewarded',
+            'Rewarded ad loaded in ${duration?.inMilliseconds ?? 0}ms '
+                'response=${ad.responseInfo?.responseId ?? 'n/a'}',
+          );
         },
         onAdFailedToLoad: (error) {
           _isLoading = false;
           _rewardedAd = null;
+          _lastLoadFailure =
+              'code=${error.code} domain=${error.domain} message=${error.message}';
+          GameLog.info(
+            'ads.rewarded',
+            'Rewarded ad failed to load: $_lastLoadFailure',
+            error: error,
+          );
         },
       ),
     );
   }
 
-  Future<bool> ensureLoaded() async {
-    if (isReady) return true;
-    await preload();
+  Future<bool> ensureLoaded({
+    Duration timeout = const Duration(seconds: 8),
+    bool forceReload = false,
+  }) async {
+    if (isReady) {
+      GameLog.info(
+        'ads.rewarded',
+        'ensureLoaded resolved immediately from cache',
+      );
+      return true;
+    }
+    await preload(force: forceReload);
 
-    final completer = Completer<bool>();
-    var checks = 0;
-    Timer.periodic(const Duration(milliseconds: 250), (timer) {
-      checks++;
-      if (isReady) {
-        timer.cancel();
-        completer.complete(true);
-      } else if (!_isLoading || checks >= 16) {
-        timer.cancel();
-        completer.complete(isReady);
-      }
-    });
-    return completer.future;
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (isReady) return true;
+      if (!_isLoading) break;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+
+    final ready = isReady;
+    GameLog.info(
+      'ads.rewarded',
+      ready
+          ? 'ensureLoaded finished with a ready ad'
+          : 'ensureLoaded timed out or stopped loading. lastError=${_lastLoadFailure ?? 'none'}',
+    );
+    return ready;
   }
 
-  Future<bool> show({
+  Future<RewardedAdShowOutcome> show({
     required VoidCallback onRewarded,
     VoidCallback? onDismissed,
+    Duration timeout = const Duration(seconds: 75),
   }) async {
-    if (_rewardedAd == null) return false;
+    if (_rewardedAd == null) {
+      GameLog.info('ads.rewarded', 'Show requested with no cached rewarded ad');
+      return RewardedAdShowOutcome.unavailable;
+    }
 
     final ad = _rewardedAd!;
     _rewardedAd = null;
     var rewarded = false;
+    final completer = Completer<RewardedAdShowOutcome>();
+    Timer? timeoutTimer;
+
+    void complete(RewardedAdShowOutcome outcome) {
+      if (completer.isCompleted) return;
+      timeoutTimer?.cancel();
+      completer.complete(outcome);
+    }
 
     ad.fullScreenContentCallback = FullScreenContentCallback(
       onAdDismissedFullScreenContent: (ad) {
+        GameLog.info(
+          'ads.rewarded',
+          rewarded
+              ? 'Rewarded ad dismissed after reward'
+              : 'Rewarded ad dismissed before reward',
+        );
         ad.dispose();
         if (!rewarded) {
           onDismissed?.call();
+          complete(RewardedAdShowOutcome.dismissed);
+        } else {
+          complete(RewardedAdShowOutcome.rewarded);
         }
         unawaited(preload());
       },
       onAdFailedToShowFullScreenContent: (ad, error) {
+        GameLog.info(
+          'ads.rewarded',
+          'Rewarded ad failed to show: code=${error.code} message=${error.message}',
+          error: error,
+        );
         ad.dispose();
         onDismissed?.call();
+        complete(RewardedAdShowOutcome.failedToShow);
         unawaited(preload());
       },
     );
 
+    timeoutTimer = Timer(timeout, () {
+      GameLog.info(
+        'ads.rewarded',
+        'Rewarded ad show timed out after ${timeout.inSeconds}s',
+      );
+      onDismissed?.call();
+      complete(RewardedAdShowOutcome.timedOut);
+      ad.dispose();
+      unawaited(preload());
+    });
+
+    GameLog.info('ads.rewarded', 'Showing rewarded ad');
     await ad.show(
       onUserEarnedReward: (ad, reward) {
         rewarded = true;
+        GameLog.info(
+          'ads.rewarded',
+          'User earned reward type=${reward.type} amount=${reward.amount}',
+        );
         onRewarded();
       },
     );
 
-    return true;
+    return completer.future;
   }
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await MobileAds.instance.initialize();
+  await AdBootstrap.instance.initialize();
   unawaited(RewardedLifeService.instance.preload());
   final saveBundle = await GameStorage.load();
   runApp(AetherLexiconApp(initialSave: saveBundle));
@@ -241,7 +384,7 @@ class AetherLexiconApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Eider Lexicon',
+      title: 'Aether Lexicon',
       theme: ThemeData(
         brightness: Brightness.dark,
         scaffoldBackgroundColor: Colors.black,
@@ -277,10 +420,16 @@ class _RootCoordinatorState extends State<RootCoordinator> {
   }
 
   Future<void> _persist() async {
+    GameLog.info(
+      'nav.save',
+      'Persisting progress: unlocked=${_saveBundle.unlockedLevelCount} '
+          'last=${_saveBundle.lastLevelIndex}',
+    );
     await GameStorage.save(_saveBundle);
   }
 
   void _goTo(AppScreen screen) {
+    GameLog.info('nav.screen', 'Switching screen $_screen -> $screen');
     setState(() => _screen = screen);
     if (screen != AppScreen.splash) {
       unawaited(GameFeedback.instance.playGameMusic());
@@ -288,9 +437,20 @@ class _RootCoordinatorState extends State<RootCoordinator> {
   }
 
   void _goToLevel(int index) {
+    final maxUnlockedIndex = max(0, _saveBundle.unlockedLevelCount - 1);
+    final safeIndex = index.clamp(0, levels.length - 1);
+    if (safeIndex > maxUnlockedIndex) {
+      GameLog.info(
+        'nav.level',
+        'Blocked attempt to open locked level index=$safeIndex unlockedUntil=$maxUnlockedIndex',
+      );
+      return;
+    }
+
+    GameLog.info('nav.level', 'Opening level index=$safeIndex');
     setState(() {
-      _selectedLevelIndex = index;
-      _saveBundle = _saveBundle.copyWith(lastLevelIndex: index);
+      _selectedLevelIndex = safeIndex;
+      _saveBundle = _saveBundle.copyWith(lastLevelIndex: safeIndex);
       _screen = AppScreen.game;
     });
     unawaited(GameFeedback.instance.playGameMusic());
@@ -327,15 +487,18 @@ class _RootCoordinatorState extends State<RootCoordinator> {
       bestTimeBonus: max(existing?.bestTimeBonus ?? 0, result.timeBonus),
     );
 
-    final nextUnlocked = max(
-      _saveBundle.unlockedLevelCount,
-      min(levels.length, result.levelIndex + 2),
+    final nextUnlocked = _deriveUnlockedLevelCount(oldProgress);
+    final nextLevelIndex = min(result.levelIndex + 1, nextUnlocked - 1);
+    GameLog.info(
+      'level.complete',
+      'Completed level=${result.levelIndex + 1} score=${result.score} '
+          'stars=${result.stars} unlocked=$nextUnlocked next=$nextLevelIndex',
     );
 
     setState(() {
       _saveBundle = _saveBundle.copyWith(
         unlockedLevelCount: nextUnlocked,
-        lastLevelIndex: min(result.levelIndex + 1, levels.length - 1),
+        lastLevelIndex: nextLevelIndex,
         levelProgress: oldProgress,
       );
     });
@@ -408,6 +571,7 @@ class _RootCoordinatorState extends State<RootCoordinator> {
             onBack: () => _goTo(AppScreen.menu),
           ),
           AppScreen.game => GameplayScreen(
+            key: ValueKey(levels[_selectedLevelIndex].id),
             level: levels[_selectedLevelIndex],
             settings: _saveBundle.settings,
             previousProgress:
@@ -531,6 +695,19 @@ class GameStorage {
       }
     }
 
+    final normalizedUnlocked = _deriveUnlockedLevelCount(progress);
+    final storedLastLevel = prefs.getInt(_lastLevelKey) ?? 0;
+    final normalizedLastLevel = storedLastLevel.clamp(
+      0,
+      normalizedUnlocked - 1,
+    );
+    GameLog.info(
+      'storage.load',
+      'Loaded progress: storedUnlocked=${prefs.getInt(_unlockedKey) ?? 1} '
+          'normalizedUnlocked=$normalizedUnlocked storedLast=$storedLastLevel '
+          'normalizedLast=$normalizedLastLevel',
+    );
+
     return SaveBundle(
       settings: AppSettings(
         soundOn: prefs.getBool(_soundKey) ?? true,
@@ -539,21 +716,29 @@ class GameStorage {
         intenseTheme: prefs.getBool(_themeKey) ?? true,
         hardMode: prefs.getBool(_hardModeKey) ?? false,
       ),
-      unlockedLevelCount: max(1, prefs.getInt(_unlockedKey) ?? 1),
-      lastLevelIndex: prefs.getInt(_lastLevelKey) ?? 0,
+      unlockedLevelCount: normalizedUnlocked,
+      lastLevelIndex: normalizedLastLevel,
       levelProgress: progress,
     );
   }
 
   static Future<void> save(SaveBundle bundle) async {
     final prefs = await SharedPreferences.getInstance();
+    final normalizedUnlocked = _deriveUnlockedLevelCount(bundle.levelProgress);
+    final safeUnlocked = normalizedUnlocked;
+    final safeLastLevel = bundle.lastLevelIndex.clamp(0, safeUnlocked - 1);
+    GameLog.info(
+      'storage.save',
+      'Saving progress: requestedUnlocked=${bundle.unlockedLevelCount} '
+          'safeUnlocked=$safeUnlocked last=$safeLastLevel',
+    );
     await prefs.setBool(_soundKey, bundle.settings.soundOn);
     await prefs.setBool(_musicKey, bundle.settings.musicOn);
     await prefs.setBool(_animationsKey, bundle.settings.animationsOn);
     await prefs.setBool(_themeKey, bundle.settings.intenseTheme);
     await prefs.setBool(_hardModeKey, bundle.settings.hardMode);
-    await prefs.setInt(_unlockedKey, bundle.unlockedLevelCount);
-    await prefs.setInt(_lastLevelKey, bundle.lastLevelIndex);
+    await prefs.setInt(_unlockedKey, safeUnlocked);
+    await prefs.setInt(_lastLevelKey, safeLastLevel);
 
     for (final level in levels) {
       final progress = bundle.levelProgress[level.id];
@@ -569,6 +754,19 @@ class GameStorage {
       );
     }
   }
+}
+
+int _deriveUnlockedLevelCount(Map<int, LevelProgress> progress) {
+  var unlocked = 1;
+  for (var index = 0; index < levels.length; index++) {
+    final levelId = levels[index].id;
+    final completed = progress[levelId]?.completed ?? false;
+    if (!completed) {
+      break;
+    }
+    unlocked = min(levels.length, index + 2);
+  }
+  return unlocked;
 }
 
 class LevelDefinition {
@@ -623,7 +821,7 @@ List<LevelDefinition> _buildLevels() {
       category: seed.category,
       difficulty: _difficultyForLevel(index),
       clue:
-          '${seed.category} signal • ${word.length} letters. Decode the hidden English word.',
+          '${seed.category} • ${word.length} letters. Decode the hidden English word.',
       extraLetters: extraLetters,
       fixedLetters: fixedLetters,
       timeLimitSeconds: timeLimit,
@@ -960,7 +1158,7 @@ class _SplashScreenState extends State<SplashScreen>
                 child: Column(
                   children: [
                     Text(
-                      'EIDER',
+                      'AETHER',
                       style: TextStyle(
                         fontSize: 18,
                         letterSpacing: 8,
@@ -1106,7 +1304,7 @@ class MainMenuScreen extends StatelessWidget {
                           ),
                           const SizedBox(height: 18),
                           const Text(
-                            'EIDER',
+                            'AETHER',
                             style: TextStyle(
                               fontSize: 18,
                               letterSpacing: 10,
@@ -1137,7 +1335,7 @@ class MainMenuScreen extends StatelessWidget {
                           const SizedBox(height: 10),
                           Text(
                             'Build words. Unlock constellations of vocabulary. '
-                            'Master glowing puzzle cells across 15 handcrafted levels.',
+                            'Master glowing puzzle cells across 200 handcrafted levels.',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 15,
@@ -1463,7 +1661,7 @@ class AboutScreen extends StatelessWidget {
                   AboutPanel(
                     title: 'Game Description',
                     body:
-                        'Eider Lexicon is a stylish word puzzle where players build '
+                        'AETHER Lexicon is a stylish word puzzle where players build '
                         'English vocabulary using glowing futuristic cells and a '
                         'dynamic glassmorphism interface.',
                   ),
@@ -1545,14 +1743,19 @@ class _GameplayScreenState extends State<GameplayScreen>
   bool _showCompletion = false;
   bool _showFailure = false;
   bool _showRewardAd = false;
+  bool _showAdRecovery = false;
   bool _allowRetryAfterFailure = true;
   bool _rewardAdUsed = false;
   bool _rewardAdLoading = false;
   bool _rewardAdAvailable = false;
+  bool _courtesyContinueUsed = false;
   int _score = 0;
   int _mistakes = 0;
   int _hintsUsed = 0;
   int _timeBonus = 0;
+  String _adRecoveryMessage =
+      'Rewarded ad could not restore lives for this run.';
+  String _failureMessage = 'Try again.';
 
   @override
   void initState() {
@@ -1597,19 +1800,25 @@ class _GameplayScreenState extends State<GameplayScreen>
     _showCompletion = false;
     _showFailure = false;
     _showRewardAd = false;
+    _showAdRecovery = false;
     _allowRetryAfterFailure = true;
     _rewardAdUsed = false;
     _rewardAdLoading = false;
     _rewardAdAvailable = false;
+    _courtesyContinueUsed = false;
     _score = 0;
     _mistakes = 0;
     _hintsUsed = 0;
     _timeBonus = 0;
     _remainingSeconds = widget.level.timeLimitSeconds ?? 0;
-    _lives = widget.settings.hardMode ? 2 : 3;
+    _lives = _baseLifeCount;
     _startTime = DateTime.now();
     _buildSlots();
     _buildTiles();
+    GameLog.info(
+      'level.state',
+      'Starting level=${widget.level.id} lives=$_lives hardMode=${widget.settings.hardMode}',
+    );
     unawaited(RewardedLifeService.instance.preload());
     if (widget.level.timeLimitSeconds != null) {
       _timer = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -1628,6 +1837,8 @@ class _GameplayScreenState extends State<GameplayScreen>
       setState(() {});
     }
   }
+
+  int get _baseLifeCount => widget.settings.hardMode ? 2 : 3;
 
   void _buildSlots() {
     final letters = widget.level.upperWord.split('');
@@ -1677,6 +1888,10 @@ class _GameplayScreenState extends State<GameplayScreen>
   void _resetWord() {
     if (_solved || _failed) return;
     unawaited(GameFeedback.instance.tap());
+    _resetBoardState();
+  }
+
+  void _resetBoardState() {
     setState(() {
       for (final slot in _slots) {
         if (slot.fixed ||
@@ -1803,35 +2018,17 @@ class _GameplayScreenState extends State<GameplayScreen>
     _mistakes++;
     _lives--;
     unawaited(GameFeedback.instance.failure());
+    GameLog.info(
+      'level.state',
+      'Wrong answer on level=${widget.level.id} mistakes=$_mistakes lives=$_lives',
+    );
     _shakeController.forward(from: 0);
     if (_lives <= 0) {
       _offerRewardedContinue();
       return;
     }
 
-    setState(() {
-      for (final slot in _slots) {
-        if (slot.fixed || slot.locked && slot.tileId == null) {
-          continue;
-        }
-        if (slot.tileId != null) {
-          final tileIndex = _tiles.indexWhere((tile) => tile.id == slot.tileId);
-          if (tileIndex != -1) {
-            _tiles[tileIndex] = _tiles[tileIndex].copyWith(used: false);
-          }
-        }
-        slot
-          ..currentLetter = null
-          ..tileId = null
-          ..locked = false;
-      }
-      for (final entry in widget.level.fixedLetters.entries) {
-        _slots[entry.key]
-          ..currentLetter = entry.value
-          ..locked = true
-          ..fixed = true;
-      }
-    });
+    _resetBoardState();
   }
 
   void _completeLevel() {
@@ -1886,8 +2083,13 @@ class _GameplayScreenState extends State<GameplayScreen>
       return;
     }
 
+    GameLog.info(
+      'ads.flow',
+      'Out of lives on level=${widget.level.id}. ready=${RewardedLifeService.instance.isReady}',
+    );
     setState(() {
       _showRewardAd = true;
+      _showAdRecovery = false;
       _rewardAdLoading = true;
       _rewardAdAvailable = RewardedLifeService.instance.isReady;
     });
@@ -1898,61 +2100,115 @@ class _GameplayScreenState extends State<GameplayScreen>
       _rewardAdLoading = false;
       _rewardAdAvailable = loaded;
     });
+    if (!loaded) {
+      _showAdRecoveryOptions(
+        RewardedLifeService.instance.lastLoadFailure == null
+            ? 'Rewarded ad is unavailable right now.'
+            : 'Rewarded ad failed to load. ${RewardedLifeService.instance.lastLoadFailure}',
+      );
+    }
   }
 
   Future<void> _claimRewardedLives() async {
     if (!_rewardAdAvailable) {
-      _triggerFailure(
-        'Rewarded ad was unavailable, so this run was closed.',
-        allowRetry: false,
+      _showAdRecoveryOptions(
+        RewardedLifeService.instance.lastLoadFailure == null
+            ? 'Rewarded ad is unavailable right now.'
+            : 'Rewarded ad failed to load. ${RewardedLifeService.instance.lastLoadFailure}',
       );
       return;
     }
-    final shown = await RewardedLifeService.instance.show(
+    setState(() => _rewardAdLoading = true);
+    final outcome = await RewardedLifeService.instance.show(
       onRewarded: _grantRewardedLives,
       onDismissed: () {
         if (mounted && !_rewardAdUsed) {
-          _triggerFailure(
-            'Ad was closed before reward. Try the level again.',
-            allowRetry: false,
+          _showAdRecoveryOptions(
+            'Rewarded ad was closed before the reward landed.',
           );
         }
       },
     );
-    if (shown) {
-      setState(() => _showRewardAd = false);
-      return;
+    if (!mounted) return;
+    setState(() => _rewardAdLoading = false);
+    switch (outcome) {
+      case RewardedAdShowOutcome.rewarded:
+        return;
+      case RewardedAdShowOutcome.dismissed:
+        return;
+      case RewardedAdShowOutcome.failedToShow:
+        _showAdRecoveryOptions('Rewarded ad failed to show on this device.');
+        return;
+      case RewardedAdShowOutcome.unavailable:
+        _showAdRecoveryOptions('Rewarded ad is no longer available.');
+        return;
+      case RewardedAdShowOutcome.timedOut:
+        _showAdRecoveryOptions('Rewarded ad timed out before completing.');
+        return;
     }
-    _triggerFailure(
-      'Rewarded ad was unavailable, so this run was closed.',
-      allowRetry: false,
-    );
   }
 
   void _grantRewardedLives() {
     unawaited(GameFeedback.instance.success());
     if (!mounted) return;
+    GameLog.info('ads.flow', 'Reward granted on level=${widget.level.id}');
     setState(() {
       _rewardAdUsed = true;
       _showRewardAd = false;
-      _lives = 3;
+      _showAdRecovery = false;
+      _lives = _baseLifeCount;
     });
-    _resetWord();
+    _resetBoardState();
+  }
+
+  void _showAdRecoveryOptions(String message) {
+    if (!mounted) return;
+    GameLog.info('ads.flow', 'Showing ad recovery options: $message');
+    setState(() {
+      _showRewardAd = false;
+      _showAdRecovery = true;
+      _rewardAdLoading = false;
+      _adRecoveryMessage = message;
+    });
+  }
+
+  void _continueWithoutAd() {
+    if (_courtesyContinueUsed) {
+      _triggerFailure(
+        'No more courtesy continues remain for this run.',
+        allowRetry: true,
+      );
+      return;
+    }
+    GameLog.info(
+      'ads.flow',
+      'Granting courtesy continue on level=${widget.level.id}',
+    );
+    setState(() {
+      _courtesyContinueUsed = true;
+      _showAdRecovery = false;
+      _showRewardAd = false;
+      _lives = _baseLifeCount;
+    });
+    _resetBoardState();
   }
 
   void _triggerFailure(String message, {bool allowRetry = true}) {
     _timer?.cancel();
     unawaited(GameFeedback.instance.failure());
+    GameLog.info(
+      'level.failure',
+      'Failing level=${widget.level.id} allowRetry=$allowRetry message=$message',
+    );
     setState(() {
       _failed = true;
       _showFailure = true;
       _showRewardAd = false;
+      _showAdRecovery = false;
       _allowRetryAfterFailure = allowRetry;
       _failureMessage = message;
     });
   }
-
-  String _failureMessage = 'Try again.';
 
   @override
   Widget build(BuildContext context) {
@@ -2248,10 +2504,18 @@ class _GameplayScreenState extends State<GameplayScreen>
                 isLoading: _rewardAdLoading,
                 adAvailable: _rewardAdAvailable,
                 onClaim: _rewardAdLoading ? null : _claimRewardedLives,
-                onSkip: () => _triggerFailure(
-                  'Continue was locked because the rewarded ad was skipped.',
-                  allowRetry: false,
+                onSkip: () => _showAdRecoveryOptions(
+                  'Rewarded ad was skipped before it could restore lives.',
                 ),
+              ),
+            if (_showAdRecovery)
+              AdRecoveryOverlay(
+                message: _adRecoveryMessage,
+                canRetryLoad: !_rewardAdLoading,
+                canContinue: !_courtesyContinueUsed,
+                onRetryLoad: () => _offerRewardedContinue(),
+                onContinue: _continueWithoutAd,
+                onBackToLevels: widget.onOpenLevels,
               ),
             if (_showFailure)
               FailureOverlay(
@@ -2263,7 +2527,7 @@ class _GameplayScreenState extends State<GameplayScreen>
                         _startLevel();
                       }
                     : null,
-                onBackToMenu: widget.onBackToMenu,
+                onBackToLevels: widget.onOpenLevels,
               ),
           ],
         ),
@@ -2613,7 +2877,7 @@ class MenuButton extends StatelessWidget {
 
   final String label;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final bool primary;
 
   @override
@@ -2627,42 +2891,47 @@ class MenuButton extends StatelessWidget {
 
     return SizedBox(
       width: double.infinity,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(24),
-          boxShadow: [
-            BoxShadow(
-              color: (primary ? const Color(0xFF56DFFF) : Colors.black)
-                  .withValues(alpha: primary ? 0.32 : 0.18),
-              blurRadius: 20,
-              offset: const Offset(0, 12),
-              spreadRadius: -8,
-            ),
-          ],
-          gradient: LinearGradient(colors: gradient),
-        ),
-        child: FilledButton.icon(
-          onPressed: () {
-            unawaited(GameFeedback.instance.tap());
-            onPressed();
-          },
-          style: FilledButton.styleFrom(
-            backgroundColor: Colors.transparent,
-            foregroundColor: Colors.white,
-            shadowColor: Colors.transparent,
-            padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 18),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24),
-              side: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
-            ),
+      child: Opacity(
+        opacity: onPressed == null ? 0.5 : 1,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            boxShadow: [
+              BoxShadow(
+                color: (primary ? const Color(0xFF56DFFF) : Colors.black)
+                    .withValues(alpha: primary ? 0.32 : 0.18),
+                blurRadius: 20,
+                offset: const Offset(0, 12),
+                spreadRadius: -8,
+              ),
+            ],
+            gradient: LinearGradient(colors: gradient),
           ),
-          icon: Icon(icon),
-          label: Text(
-            label,
-            style: const TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 0.5,
+          child: FilledButton.icon(
+            onPressed: onPressed == null
+                ? null
+                : () {
+                    unawaited(GameFeedback.instance.tap());
+                    onPressed?.call();
+                  },
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.transparent,
+              foregroundColor: Colors.white,
+              shadowColor: Colors.transparent,
+              padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 18),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(24),
+                side: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
+              ),
+            ),
+            icon: Icon(icon),
+            label: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.5,
+              ),
             ),
           ),
         ),
@@ -2882,7 +3151,8 @@ class SettingsToggleTile extends StatelessWidget {
       child: SwitchListTile.adaptive(
         value: value,
         contentPadding: EdgeInsets.zero,
-        activeColor: const Color(0xFF7CEFFF),
+        activeThumbColor: const Color(0xFF7CEFFF),
+        activeTrackColor: const Color(0xFF7CEFFF).withValues(alpha: 0.38),
         title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
         subtitle: Text(subtitle),
         onChanged: onChanged,
@@ -2971,8 +3241,9 @@ class WordSlotCell extends StatelessWidget {
             ? 0.5 + (sin(pulseAnimation.value * pi * 2) * 0.5)
             : 0.4;
         return DragTarget<int>(
-          onWillAccept: (data) => !slot.locked && slot.currentLetter == null,
-          onAccept: onAcceptTile,
+          onWillAcceptWithDetails: (details) =>
+              !slot.locked && slot.currentLetter == null,
+          onAcceptWithDetails: (details) => onAcceptTile(details.data),
           builder: (context, candidateData, rejectedData) {
             final hovering = candidateData.isNotEmpty;
             return GestureDetector(
@@ -3492,13 +3763,13 @@ class FailureOverlay extends StatelessWidget {
     required this.message,
     required this.onRetry,
     required this.canRetry,
-    required this.onBackToMenu,
+    required this.onBackToLevels,
   });
 
   final String message;
   final VoidCallback? onRetry;
   final bool canRetry;
-  final VoidCallback onBackToMenu;
+  final VoidCallback onBackToLevels;
 
   @override
   Widget build(BuildContext context) {
@@ -3545,9 +3816,92 @@ class FailureOverlay extends StatelessWidget {
                     const SizedBox(height: 10),
                   ],
                   MenuButton(
-                    label: canRetry ? 'Back to Menu' : 'Return to Menu',
-                    icon: Icons.home_rounded,
-                    onPressed: onBackToMenu,
+                    label: 'Back to Levels',
+                    icon: Icons.grid_view_rounded,
+                    onPressed: onBackToLevels,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class AdRecoveryOverlay extends StatelessWidget {
+  const AdRecoveryOverlay({
+    super.key,
+    required this.message,
+    required this.canRetryLoad,
+    required this.canContinue,
+    required this.onRetryLoad,
+    required this.onContinue,
+    required this.onBackToLevels,
+  });
+
+  final String message;
+  final bool canRetryLoad;
+  final bool canContinue;
+  final VoidCallback onRetryLoad;
+  final VoidCallback onContinue;
+  final VoidCallback onBackToLevels;
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black.withValues(alpha: 0.6),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: GlassPanel(
+              width: 430,
+              glowColor: const Color(0xFF72E8FF),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.signal_wifi_connected_no_internet_4_rounded,
+                    size: 52,
+                    color: Color(0xFF78EAFF),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'Continue Options',
+                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.w900),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 15,
+                      height: 1.45,
+                      color: Colors.white.withValues(alpha: 0.78),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  MenuButton(
+                    label: canRetryLoad ? 'Retry Ad' : 'Loading...',
+                    icon: canRetryLoad
+                        ? Icons.refresh_rounded
+                        : Icons.hourglass_bottom_rounded,
+                    onPressed: canRetryLoad ? onRetryLoad : null,
+                    primary: true,
+                  ),
+                  const SizedBox(height: 10),
+                  MenuButton(
+                    label: canContinue ? 'Continue' : 'Continue Used',
+                    icon: Icons.favorite_rounded,
+                    onPressed: canContinue ? onContinue : null,
+                  ),
+                  const SizedBox(height: 10),
+                  MenuButton(
+                    label: 'Back to Levels',
+                    icon: Icons.grid_view_rounded,
+                    onPressed: onBackToLevels,
                   ),
                 ],
               ),
